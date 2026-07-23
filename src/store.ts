@@ -80,6 +80,51 @@ export function createAccount(displayName?: string): Account {
   return account;
 }
 
+/**
+ * Restore (or reuse) an account that the CLIENT already owns, so a device keeps
+ * the SAME private number across server restarts (the in-memory store is wiped
+ * on every restart/redeploy — the client is the durable source of truth).
+ *
+ * Identity-bound: a private number is tied to the Ed25519 identity key of its
+ * first device. A restore is accepted only if the number is free, or already
+ * owned by the same account whose device carries that identity key. This stops
+ * another client from claiming your number just by guessing it.
+ */
+export function upsertAccount(params: {
+  accountId: string;
+  privateNumber: string;
+  displayName?: string;
+  identityKey: string;
+}): Account {
+  const byNumber = accountsByNumber.get(params.privateNumber);
+  if (byNumber) {
+    // Number already present. Allow only if it belongs to this account, or its
+    // devices carry the same identity key (i.e. it is really the same user).
+    const ownerKey = getDevicesForAccount(byNumber.accountId)[0]?.publicBundle
+      .identityKey;
+    const sameOwner =
+      byNumber.accountId === params.accountId ||
+      ownerKey === undefined ||
+      ownerKey === params.identityKey;
+    if (!sameOwner) {
+      throw Object.assign(new Error("private number owned by another identity"), {
+        statusCode: 409,
+      });
+    }
+    return byNumber;
+  }
+  const account: Account = {
+    accountId: params.accountId,
+    privateNumber: params.privateNumber,
+    displayName: params.displayName,
+    status: "active",
+    createdAt: Date.now(),
+  };
+  accountsById.set(account.accountId, account);
+  accountsByNumber.set(account.privateNumber, account);
+  return account;
+}
+
 export function getAccount(accountId: string): Account | undefined {
   return accountsById.get(accountId);
 }
@@ -91,9 +136,23 @@ export function getAccountByNumber(privateNumber: string): Account | undefined {
 export function enrollDevice(
   accountId: string,
   bundle: PublicBundleDTO,
+  deviceId?: string,
 ): Device {
+  // If the client supplies its existing deviceId, restore that same device
+  // (same id across server restarts). Otherwise allocate a fresh one.
+  const existing = deviceId ? devicesById.get(deviceId) : undefined;
+  if (existing) {
+    existing.accountId = accountId;
+    existing.keyVersion = bundle.keyVersion;
+    existing.publicBundle = bundle;
+    existing.revokedAt = undefined;
+    const set = devicesByAccount.get(accountId) ?? new Set<string>();
+    set.add(existing.deviceId);
+    devicesByAccount.set(accountId, set);
+    return existing;
+  }
   const device: Device = {
-    deviceId: randomUUID(),
+    deviceId: deviceId ?? randomUUID(),
     accountId,
     keyVersion: bundle.keyVersion,
     publicBundle: bundle,

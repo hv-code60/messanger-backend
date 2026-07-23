@@ -27,6 +27,7 @@ import {
   getDevicesForAccount,
   newMessageId,
   revokeDevice,
+  upsertAccount,
   type PublicBundleDTO,
 } from "./store.ts";
 
@@ -52,9 +53,45 @@ await registerRealtime(app);
 
 app.get("/health", async () => ({ status: "ok", ts: Date.now() }));
 
-/** POST /v1/accounts — register and allocate a 10-digit private ID. */
+/**
+ * POST /v1/accounts
+ *  - New account: `{ displayName }` -> allocate a fresh 10-digit private ID.
+ *  - Restore (self-heal after a server restart): `{ accountId, privateNumber,
+ *    identityKey, displayName }` -> re-create the SAME account the client
+ *    already owns, so its private number never changes (identity-bound).
+ */
 app.post("/v1/accounts", async (request, reply) => {
-  const body = (request.body ?? {}) as { displayName?: string };
+  const body = (request.body ?? {}) as {
+    displayName?: string;
+    accountId?: string;
+    privateNumber?: string;
+    identityKey?: string;
+  };
+
+  if (body.accountId && body.privateNumber && body.identityKey) {
+    if (!/^[1-9]\d{9}$/.test(body.privateNumber)) {
+      return reply.code(400).send({ error: "invalid privateNumber" });
+    }
+    try {
+      const account = upsertAccount({
+        accountId: body.accountId,
+        privateNumber: body.privateNumber,
+        displayName: body.displayName?.slice(0, 64),
+        identityKey: body.identityKey,
+      });
+      return reply.code(200).send({
+        accountId: account.accountId,
+        privateNumber: account.privateNumber,
+        displayName: account.displayName,
+        createdAt: account.createdAt,
+        restored: true,
+      });
+    } catch (err) {
+      const code = (err as { statusCode?: number }).statusCode ?? 500;
+      return reply.code(code).send({ error: (err as Error).message });
+    }
+  }
+
   const account = createAccount(body.displayName?.slice(0, 64));
   return reply.code(201).send({
     accountId: account.accountId,
@@ -64,11 +101,15 @@ app.post("/v1/accounts", async (request, reply) => {
   });
 });
 
-/** POST /v1/devices — enroll a device's public bundle under an account. */
+/**
+ * POST /v1/devices — enroll (or restore) a device's public bundle.
+ * Pass `deviceId` to keep the same device id across server restarts.
+ */
 app.post("/v1/devices", async (request, reply) => {
   const body = (request.body ?? {}) as {
     accountId?: string;
     bundle?: PublicBundleDTO;
+    deviceId?: string;
   };
   if (!body.accountId || !body.bundle) {
     return reply.code(400).send({ error: "accountId and bundle are required" });
@@ -81,7 +122,7 @@ app.post("/v1/devices", async (request, reply) => {
   const valid = await verifyBundle(body.bundle).catch(() => false);
   if (!valid) return reply.code(400).send({ error: "invalid bundle signature" });
 
-  const device = enrollDevice(account.accountId, body.bundle);
+  const device = enrollDevice(account.accountId, body.bundle, body.deviceId);
   return reply.code(201).send({
     deviceId: device.deviceId,
     keyVersion: device.keyVersion,
