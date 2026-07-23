@@ -1,0 +1,20 @@
+# Render blueprint for the pvt. Messenger backend (this repo IS the backend).
+# In Render: New -> Blueprint -> pick this repo. Or create a Web Service with
+# Root Directory left as "." (the repo root).
+services:
+  - type: web
+    name: pvt-messenger-backend
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      # Node 22.6+ is required for --experimental-strip-types.
+      - key: NODE_VERSION
+        value: 22.20.0
+      - key: NODE_ENV
+        value: production
+      # Your Vercel frontend URL, e.g. https://messanger-frontend.vercel.app
+      - key: WEB_ORIGIN
+        sync: false
